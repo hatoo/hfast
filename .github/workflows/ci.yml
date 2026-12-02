@@ -36,6 +36,27 @@ jobs:
         run: python -m pip install -r benchmarks/interop-requirements.txt
       - name: Protocol interoperability
         run: python benchmarks/interoperability.py target/release/hfast
+      - name: Experimental QUIC path MTU probes and black-hole fallback
+        run: |
+          mkdir "$RUNNER_TEMP/pmtu"
+          for threads in 1 2; do
+            for cap in 1200 1300 1400 default; do
+              python benchmarks/pmtu-check.py target/release/hfast --enable --threads "$threads" --cap "$cap" --output "$RUNNER_TEMP/pmtu/clean-$cap-t$threads.json"
+            done
+            for scenario in probe-loss probe-duplicate probe-reorder path-reduction handshake-loss; do
+              python benchmarks/pmtu-check.py target/release/hfast --enable --threads "$threads" --case "$scenario" --output "$RUNNER_TEMP/pmtu/$scenario-t$threads.json"
+            done
+            for cipher in AES_128_GCM_SHA256 AES_256_GCM_SHA384 CHACHA20_POLY1305_SHA256; do
+              python benchmarks/pmtu-check.py target/release/hfast --enable --threads "$threads" --case key-update --cipher "$cipher" --output "$RUNNER_TEMP/pmtu/key-update-$cipher-t$threads.json"
+            done
+          done
+      - name: Preserve PMTU experiment ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmtu-evidence
+          path: ${{ runner.temp }}/pmtu
+          retention-days: 7
       - name: HTTP/3 critical stream closure, recovery and failure oracles
         run: |
           python -m unittest discover -s benchmarks -p test_critical_stream.py -v

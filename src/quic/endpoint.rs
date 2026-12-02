@@ -15,7 +15,7 @@ use super::packet::{self, Kind, LOCAL_CID_LEN};
 use super::wire::ConnectionId;
 use super::{
     packet::VERSION_1,
-    udp::{ReceiveBatch, SendBatch, enable_gro},
+    udp::{ReceiveBatch, SendBatch, enable_gro, enable_path_mtu_discovery},
 };
 use crate::sys;
 
@@ -39,11 +39,20 @@ pub struct Endpoint {
     max_streams: u32,
     next_cid: u64,
     out: SendBatch,
+    discover_mtu: bool,
 }
 
 impl Endpoint {
     pub fn new(socket: UdpSocket, config: Arc<rustls::ServerConfig>, max_streams: u32) -> Self {
         let _ = enable_gro(&socket);
+        let discover_mtu = std::env::var_os("HFAST_EXPERIMENTAL_PMTU").is_some_and(|v| v == "1")
+            && match enable_path_mtu_discovery(&socket) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("QUIC path MTU discovery disabled: {error}");
+                    false
+                }
+            };
         Endpoint {
             socket,
             config,
@@ -52,6 +61,7 @@ impl Endpoint {
             max_streams,
             next_cid: 1,
             out: SendBatch::new(),
+            discover_mtu,
         }
     }
 
@@ -182,7 +192,7 @@ impl Endpoint {
         let Ok(local_cid) = ConnectionId::new(&cid) else {
             return false;
         };
-        let Ok(conn) = Connection::accept(
+        let Ok(mut conn) = Connection::accept(
             &self.config,
             h.dcid,
             h.scid,
@@ -193,6 +203,9 @@ impl Endpoint {
         ) else {
             return false;
         };
+        if self.discover_mtu {
+            conn.enable_path_mtu_discovery();
+        }
         self.conns.insert(from, (conn, Instant::now(), false));
         true
     }

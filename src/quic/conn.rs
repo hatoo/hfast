@@ -438,6 +438,9 @@ pub struct Connection {
     /// How many probe timeouts have fired in a row without an acknowledgement,
     /// which is what backs the timer off
     pto_count: u32,
+    /// Enabled only by an endpoint whose socket forbids IP fragmentation.
+    discover_mtu: bool,
+    path_mtu: Option<Box<super::pmtu::PathMtu>>,
 }
 
 impl Connection {
@@ -514,7 +517,20 @@ impl Connection {
             rttvar: Duration::from_millis(166),
             rtt_probe: None,
             pto_count: 0,
+            discover_mtu: false,
+            path_mtu: None,
         })
+    }
+
+    pub(super) fn enable_path_mtu_discovery(&mut self) {
+        self.discover_mtu = true;
+    }
+
+    fn start_path_mtu_discovery(&mut self) {
+        if self.discover_mtu && self.connected && !self.tls.is_handshaking() {
+            self.discover_mtu = false;
+            self.path_mtu = super::pmtu::PathMtu::new(self.peer.max_udp_payload_size).map(Box::new);
+        }
     }
 
     /// The slot for a client bidirectional stream, made if it is new
@@ -828,6 +844,10 @@ impl Connection {
                     }
                 }
                 if space == Space::Data {
+                    if let Some(mtu) = &mut self.path_mtu {
+                        mtu.on_ack(acknowledged, Instant::now());
+                        self.closed |= mtu.failed();
+                    }
                     progress |= self.control.on_ack(largest, first_range, rest);
                     progress |= self.on_send_credit_ack(largest, first_range, rest);
                     progress |= self.handshake_done.on_ack(largest, first_range, rest);
@@ -1199,7 +1219,10 @@ impl Connection {
                     self.connected = true;
                     return Ok(());
                 }
-                None => return Ok(()),
+                None => {
+                    self.start_path_mtu_discovery();
+                    return Ok(());
+                }
             }
         }
     }
@@ -1212,7 +1235,10 @@ impl Connection {
         if let Some(close) = &self.closing {
             return close.pending;
         }
-        !self.ready.is_empty()
+        self.path_mtu
+            .as_ref()
+            .is_some_and(|m| m.probe_size().is_some())
+            || !self.ready.is_empty()
             || self.resets.iter().any(|reset| reset.flight.pending)
             || self.path_response.is_some()
             || (!self.tls.is_handshaking() && self.handshake_done.pending)
@@ -1231,6 +1257,10 @@ impl Connection {
         if let Some(close) = &mut self.closing {
             return Ok(close.transmit(out));
         }
+        if let Some(size) = self.path_mtu.as_ref().and_then(|m| m.probe_size()) {
+            self.write_mtu_probe(out, size)?;
+            return Ok(true);
+        }
         let start = out.len();
         for space in [Space::Initial, Space::Handshake, Space::Data] {
             if self.local_keys(space).is_none() {
@@ -1239,6 +1269,41 @@ impl Connection {
             self.write_packet(out, space, start)?;
         }
         Ok(out.len() > start)
+    }
+
+    /// Standalone authenticated PING/PADDING: no application/control data is
+    /// speculatively sent above the confirmed limit. Probes have their own
+    /// bounded timer and do not consume the application's RTT/PTO sample.
+    fn write_mtu_probe(&mut self, out: &mut Vec<u8>, size: usize) -> Result<()> {
+        let st = &self.spaces[Space::Data as usize];
+        let pn = st.next_pn;
+        let (truncated, pn_len) = encode_packet_number(pn, st.largest_acked);
+        let start = out.len();
+        let phase = self.key_updates.as_ref().is_some_and(|keys| keys.phase);
+        out.push(0x40 | (u8::from(phase) << 2) | (pn_len as u8 - 1));
+        out.extend_from_slice(self.peer_cid.as_slice());
+        let pn_offset = out.len() - start;
+        out.extend_from_slice(&truncated.to_be_bytes()[8 - pn_len..]);
+        let header_len = out.len() - start;
+        out.push(frame::PING as u8);
+        out.resize(start + size - TAG_LEN, 0);
+        let keys = self.local_keys(Space::Data).ok_or(Error)?;
+        let (header, payload) = out[start..].split_at_mut(header_len);
+        let tag = keys
+            .packet
+            .encrypt_in_place(pn, header, payload)
+            .map_err(|_| Error)?;
+        out.extend_from_slice(tag.as_ref());
+        let keys = self.local_keys(Space::Data).ok_or(Error)?;
+        protect_header(keys.header.as_ref(), &mut out[start..], pn_offset, pn_len)?;
+        debug_assert_eq!(out.len() - start, size);
+        self.spaces[Space::Data as usize].next_pn += 1;
+        let pto = self.pto();
+        self.path_mtu
+            .as_mut()
+            .unwrap()
+            .probe_sent(pn, Instant::now(), pto);
+        Ok(())
     }
 
     /// What the client may open and send by now
@@ -1366,7 +1431,13 @@ impl Connection {
         datagram_start: usize,
         body: &mut Vec<u8>,
     ) -> Result<()> {
-        let room = MAX_DATAGRAM.saturating_sub(out.len() - datagram_start);
+        // Keep Initial/Handshake and any coalesced datagram at the base size.
+        let limit = if space == Space::Data && out.len() == datagram_start {
+            self.path_mtu.as_ref().map_or(MAX_DATAGRAM, |m| m.current())
+        } else {
+            MAX_DATAGRAM
+        };
+        let room = limit.saturating_sub(out.len() - datagram_start);
         if room < PACKET_OVERHEAD + 4 {
             return Ok(());
         }
@@ -1378,7 +1449,7 @@ impl Connection {
         // in it.
         let pn = self.spaces[space as usize].next_pn;
 
-        body.reserve(body_room.min(MAX_DATAGRAM));
+        body.reserve(body_room);
         let st = &mut self.spaces[space as usize];
         if st.ack.owed && !st.ack.ranges.is_empty() {
             frame::put_ack(body, &st.ack.ranges, 0);
@@ -1481,12 +1552,16 @@ impl Connection {
             pn_offset - packet_start,
             pn_len,
         )?;
-        debug_assert!(out.len() - datagram_start <= MAX_DATAGRAM);
+        debug_assert!(out.len() - datagram_start <= limit);
 
         // A packet carrying nothing but an acknowledgement is not itself
         // acknowledged, so waiting for one would be waiting for ever
         if ack_eliciting {
             let now = Instant::now();
+            let pto = self.pto();
+            if let Some(mtu) = &mut self.path_mtu {
+                mtu.data_sent(pn, out.len() - datagram_start, now, pto);
+            }
             self.spaces[space as usize].oldest_sent.get_or_insert(now);
             if self.rtt_probe.is_none() {
                 self.rtt_probe = Some((space, pn, now));
@@ -1513,7 +1588,11 @@ impl Connection {
             .key_updates
             .as_ref()
             .and_then(|keys| keys.previous.as_ref().map(|(_, until)| *until));
-        self.loss_timeout().into_iter().chain(key_deadline).min()
+        self.loss_timeout()
+            .into_iter()
+            .chain(key_deadline)
+            .chain(self.path_mtu.as_ref().and_then(|m| m.timeout()))
+            .min()
     }
 
     fn pto(&self) -> Duration {
@@ -1528,9 +1607,21 @@ impl Connection {
     /// Discard expired receive keys and put back flight data only when its own
     /// PTO expires. Key retirement alone must not trigger retransmissions.
     pub fn on_timeout(&mut self, now: Instant) {
+        if self.closed {
+            return;
+        }
         if let Some(close) = &self.closing {
             self.closed |= now >= close.deadline;
             return;
+        }
+        if let Some(mtu) = &mut self.path_mtu {
+            mtu.on_timeout(now);
+            if mtu.failed() {
+                // The path failed three base-size probes. QUIC cannot use a
+                // path that cannot carry 1200-byte datagrams (RFC 9000 §14.2).
+                self.closed = true;
+                return;
+            }
         }
         if let Some(keys) = self.key_updates.as_mut()
             && keys
@@ -1544,6 +1635,9 @@ impl Connection {
             return;
         }
         self.pto_count = self.pto_count.saturating_add(1);
+        if let Some(mtu) = &mut self.path_mtu {
+            mtu.on_loss_timeout(now);
+        }
         self.rtt_probe = None;
         for st in &mut self.spaces {
             st.oldest_sent = None;
@@ -1643,6 +1737,7 @@ pub(super) mod tests {
     pub(in crate::quic) mod endpoint_timers;
     mod flight_history;
     pub(in crate::quic) mod key_updates;
+    mod path_mtu;
     mod receive_headers;
     mod response_queue;
     mod response_recovery;

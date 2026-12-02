@@ -87,6 +87,26 @@ pub(super) fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
     }
 }
 
+/// DPLPMTUD owns the payload limit: set DF while ignoring cached ICMP PMTU.
+/// If this fails, the endpoint must leave discovery disabled.
+pub(super) fn enable_path_mtu_discovery(socket: &UdpSocket) -> io::Result<()> {
+    let mode: libc::c_int = libc::IP_PMTUDISC_PROBE;
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            (&mode as *const libc::c_int).cast(),
+            std::mem::size_of_val(&mode) as _,
+        )
+    };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) struct ReceiveBatch {
     buffers: [Box<[u8]>; BATCH],
     addresses: [libc::sockaddr_in; BATCH],
@@ -781,6 +801,84 @@ mod tests {
                 Ok(messages.len())
             })
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn pmtu_probe_data_and_fallback_lengths_preserve_gso_boundaries() {
+        let spec = [
+            (1200, 1),
+            (1400, 1),
+            (1400, 1),
+            (1371, 1),
+            (1200, 1),
+            (1190, 1),
+        ];
+        for fallback in [false, true] {
+            let mut tx = batch(&spec);
+            let mut calls = 0;
+            let mut received = Vec::new();
+            tx.flush_with(|messages| {
+                calls += 1;
+                if fallback && calls == 1 {
+                    // The first base probe is a normal message; only the
+                    // following same-size large datagrams use UDP_SEGMENT.
+                    received.extend(decode(&messages[..1]));
+                    return Ok(1);
+                }
+                if fallback && calls == 2 {
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                received.extend(decode(messages));
+                Ok(messages.len())
+            })
+            .unwrap();
+            assert_eq!(
+                received,
+                spec.iter()
+                    .enumerate()
+                    .map(|(i, &(len, port))| (port, vec![i as u8; len]))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(calls, if fallback { 3 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn pmtu_socket_forbids_fragmentation_and_sends_mixed_sizes_with_gso_or_fallback() {
+        for segmentation in [false, true] {
+            let sender = socket();
+            let receiver = socket();
+            enable_path_mtu_discovery(&sender).unwrap();
+            let mut mode: libc::c_int = -1;
+            let mut length = std::mem::size_of_val(&mode) as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        sender.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_MTU_DISCOVER,
+                        (&mut mode as *mut libc::c_int).cast(),
+                        &mut length,
+                    )
+                },
+                0
+            );
+            assert_eq!(mode, libc::IP_PMTUDISC_PROBE);
+            let mut tx = SendBatch::new();
+            tx.segmentation = segmentation;
+            let sizes = [1200, 1400, 1400, 1330, 1200, 1111];
+            for (i, n) in sizes.into_iter().enumerate() {
+                tx.buffer().resize(n, i as u8);
+                tx.push(receiver.local_addr().unwrap(), &sender).unwrap();
+            }
+            tx.flush(&sender).unwrap();
+            for (i, n) in sizes.into_iter().enumerate() {
+                let mut bytes = [0; 1500];
+                let got = receiver.recv(&mut bytes).unwrap();
+                assert_eq!(got, n);
+                assert!(bytes[..got].iter().all(|&b| b == i as u8));
+            }
         }
     }
 
