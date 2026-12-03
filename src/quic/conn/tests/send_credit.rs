@@ -159,6 +159,44 @@ fn late_fragment_ack_cancels_only_pending_range_with_unacked_siblings() {
 }
 
 #[test]
+fn pto_fragment_cohorts_rotate_without_recharging_credit() {
+    let mut conn = constrained(1, 4096);
+    conn.on_stream(0, 0, b"request", true).unwrap();
+    let mut originals = Vec::new();
+    for end in 1..=RESPONSE.len() {
+        grant(&mut conn, 0, end as u64);
+        originals.push(send_data(&mut conn).0);
+    }
+    let charged = conn.send_credit.sent;
+    let mut covered = std::collections::BTreeSet::new();
+    for _ in 0..RESPONSE.len().div_ceil(2) {
+        conn.on_timeout(conn.timeout().unwrap());
+        let (_, plain) = send_data(&mut conn);
+        let parts = streams(&plain);
+        // Earlier probes can coalesce several ranges into one packet. The
+        // budget counts packet cohorts, not individual STREAM frames.
+        assert!(!parts.is_empty());
+        for (id, offset, bytes, fin) in parts {
+            assert_eq!(id, 0);
+            assert_eq!(bytes, RESPONSE[offset as usize..offset as usize + 1]);
+            assert_eq!(fin, offset as usize + 1 == RESPONSE.len());
+            covered.insert(offset);
+        }
+        assert_eq!(conn.send_credit.sent, charged);
+        assert_eq!(conn.finished, 0);
+    }
+    assert_eq!(covered, (0..RESPONSE.len() as u64).collect());
+    acknowledge(
+        &mut conn,
+        Space::Data,
+        &[(originals[0], *originals.last().unwrap())],
+    );
+    assert_eq!(conn.finished, 1);
+    assert_eq!(conn.send_credit.sent, charged);
+    idle(&mut conn);
+}
+
+#[test]
 fn fragment_ack_keeps_later_pending_range_after_partial_retry() {
     let mut conn = constrained(1, 4096);
     conn.on_stream(0, 0, b"request", true).unwrap();
@@ -168,7 +206,9 @@ fn fragment_ack_keeps_later_pending_range_after_partial_retry() {
         originals.push(send_data(&mut conn).0);
     }
     let charged = conn.send_credit.sent;
-    conn.on_send_credit_timeout();
+    // Seed all three pending ranges to exercise a partially filled retry.
+    // The connection's PTO selector is tested independently on encrypted wire.
+    conn.on_send_credit_timeout(originals.last().copied());
     let mut body = Vec::new();
     let retry = conn.spaces[Space::Data as usize].next_pn;
     // Two STREAM headers (type, ID, offset, length) and four payload bytes.

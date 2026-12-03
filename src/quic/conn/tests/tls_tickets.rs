@@ -59,10 +59,20 @@ pub(super) fn production_pair_with_params(
 }
 
 pub(super) fn production_pair_with_certificate(
+    config: rustls::ServerConfig,
+    ticket_request: bool,
+    params: Vec<u8>,
+    cert: rcgen::CertifiedKey,
+) -> (Connection, rustls::quic::ClientConnection) {
+    production_pair_with_streams(config, ticket_request, params, cert, 64)
+}
+
+pub(super) fn production_pair_with_streams(
     mut config: rustls::ServerConfig,
     ticket_request: bool,
     params: Vec<u8>,
     cert: rcgen::CertifiedKey,
+    max_streams: u64,
 ) -> (Connection, rustls::quic::ClientConnection) {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let certified = rustls::sign::CertifiedKey::from_der(
@@ -100,7 +110,7 @@ pub(super) fn production_pair_with_certificate(
         ConnectionId::new(&[1; 8]).unwrap(),
         ConnectionId::new(&[2; 8]).unwrap(),
         ConnectionId::new(&[3; 8]).unwrap(),
-        64,
+        max_streams,
         1 << 30,
         1 << 24,
     )

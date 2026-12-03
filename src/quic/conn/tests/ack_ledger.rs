@@ -239,7 +239,12 @@ fn wrapped_ledger_preserves_stop_reset_and_late_original_acks_after_pto() {
     assert_reset(&plain, 40, RESPONSE.len() as u64);
     let charged = conn.send_credit.sent;
     conn.on_timeout(conn.timeout().unwrap());
-    assert!(conn.unacked.is_empty());
+    assert_eq!(
+        conn.unacked.iter().copied().collect::<Vec<_>>(),
+        (11..20)
+            .map(|n| (packets[n], n as u64 * 4))
+            .collect::<Vec<_>>()
+    );
     assert!(!conn.send_credit.responses.is_empty());
     acknowledge(&mut conn, Space::Data, &[(packets[6], packets[19])]);
     assert_eq!(conn.finished, 19);

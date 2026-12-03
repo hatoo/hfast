@@ -315,8 +315,11 @@ fn batched_original_acks_release_all_response_slots_and_cancel_wire_work() {
     }
     let first = conn.spaces[Space::Data as usize].next_pn;
     let mut sent = 0;
+    let mut cohorts = Vec::new();
     while conn.wants_send() {
-        sent += responses(&send_data(&mut conn).1).len();
+        let count = responses(&send_data(&mut conn).1).len();
+        cohorts.push(count);
+        sent += count;
     }
     let last = conn.spaces[Space::Data as usize].next_pn - 1;
     assert_eq!(sent, 512);
@@ -325,7 +328,8 @@ fn batched_original_acks_release_all_response_slots_and_cancel_wire_work() {
     while conn.wants_send() {
         copies += responses(&send_data(&mut conn).1).len();
     }
-    assert_eq!(copies, 512);
+    assert_eq!(copies, cohorts[..2].iter().sum::<usize>());
+    assert_eq!(conn.unacked.len(), 512 - copies);
     wire_ack(&mut conn, &[(first, last)]);
     let retained = conn
         .streams

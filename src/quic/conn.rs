@@ -1553,8 +1553,14 @@ impl Connection {
                 flight.pending = true;
             }
         }
-        // An answer that was not acknowledged is queued to go again
-        for &(pn, id) in &self.unacked {
+        // PTO solicits an ACK; it is not evidence that the whole response
+        // flight was lost. Retry the two oldest packet cohorts, retaining the
+        // untouched compact suffix for late ACKs and subsequent PTOs.
+        let response_probe = self.response_probe();
+        while let Some(&(pn, id)) = self.unacked.front()
+            && response_probe.is_some_and(|last| pn <= last)
+        {
+            self.unacked.pop_front();
             if let Some(StreamSlot::Active(req)) = self
                 .streams
                 .get_mut(((id >> 2) - self.base_stream) as usize)
@@ -1567,8 +1573,7 @@ impl Connection {
                     .insert(id, Fragments::lost_response(pn));
             }
         }
-        self.unacked.clear();
-        self.on_send_credit_timeout();
+        self.on_send_credit_timeout(response_probe);
         self.control.on_timeout();
         self.handshake_done.on_timeout();
         self.streams_credit.flight.on_timeout();

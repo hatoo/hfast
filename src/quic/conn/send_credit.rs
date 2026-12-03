@@ -367,12 +367,66 @@ impl Connection {
         progress
     }
 
-    pub(super) fn on_send_credit_timeout(&mut self) {
+    /// Select the two oldest distinct *latest* transmissions of responses.
+    /// Replayed fragments move behind untouched packets on the next PTO,
+    /// without forgetting any original packet identity used by late ACKs.
+    pub(super) fn response_probe(&self) -> Option<u64> {
+        let mut oldest = [u64::MAX; 2];
+        let mut consider = |pn: u64| {
+            if pn < oldest[0] {
+                oldest = [pn, oldest[0]];
+            } else if pn > oldest[0] && pn < oldest[1] {
+                oldest[1] = pn;
+            }
+        };
+        let mut previous = None;
+        let mut packets = 0;
+        // The compact ledger is ordered, so its first two cohorts suffice.
+        for &(pn, _) in &self.unacked {
+            if previous != Some(pn) {
+                consider(pn);
+                packets += 1;
+                if packets == 2 {
+                    break;
+                }
+                previous = Some(pn);
+            }
+        }
+        for fragments in self.send_credit.responses.values() {
+            for flight in &fragments.flights {
+                // Packet-threshold loss has already queued this range; it
+                // does not consume a new PTO cohort or displace an idle one.
+                if !flight.delivery.pending
+                    && let Some(&pn) = flight.delivery.sent_in.last()
+                {
+                    consider(pn);
+                }
+            }
+        }
+        if oldest[1] != u64::MAX {
+            Some(oldest[1])
+        } else if oldest[0] != u64::MAX {
+            Some(oldest[0])
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn on_send_credit_timeout(&mut self, response_probe: Option<u64>) {
         if let Some(control) = &mut self.send_credit.control_fragments {
             control.on_timeout();
         }
         for (&id, fragments) in &mut self.send_credit.responses {
-            fragments.on_timeout();
+            for flight in &mut fragments.flights {
+                if flight
+                    .delivery
+                    .sent_in
+                    .last()
+                    .is_some_and(|pn| response_probe.is_some_and(|last| *pn <= last))
+                {
+                    flight.delivery.on_timeout();
+                }
+            }
             if fragments.pending() {
                 let StreamSlot::Active(req) =
                     &mut self.streams[((id >> 2) - self.base_stream) as usize]

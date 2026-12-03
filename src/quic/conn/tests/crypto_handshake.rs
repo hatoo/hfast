@@ -1,6 +1,8 @@
 use super::*;
 use crate::quic::wire::Reader;
 
+mod pto_flight;
+
 /// A rustls peer which consumes only authenticated wire output. The server's
 /// TLS, flight, packet-number and timer state is never seeded by the fixture.
 struct Peer {
@@ -11,6 +13,8 @@ struct Peer {
     finished: Vec<u8>,
     data_receipts: Vec<u64>,
     next_pn: u32,
+    datagrams: usize,
+    wire_bytes: usize,
 }
 
 impl Peer {
@@ -40,6 +44,8 @@ impl Peer {
             finished: Vec::new(),
             data_receipts: Vec::new(),
             next_pn: 0,
+            datagrams: 0,
+            wire_bytes: 0,
         };
         (conn, peer)
     }
@@ -119,6 +125,14 @@ impl Peer {
     /// Return authenticated packet numbers and plaintext, including ACK-only
     /// packets; only CRYPTO goes to the independent TLS implementation.
     fn drain(&mut self, conn: &mut Connection) -> Vec<(Space, u64, Vec<u8>)> {
+        self.drain_filtered(conn, |_| true)
+    }
+
+    fn drain_filtered(
+        &mut self,
+        conn: &mut Connection,
+        mut deliver: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<(Space, u64, Vec<u8>)> {
         let mut receipts = Vec::new();
         loop {
             let mut out = Vec::new();
@@ -126,6 +140,11 @@ impl Peer {
                 break;
             }
             assert!(out.len() <= MAX_DATAGRAM);
+            self.datagrams += 1;
+            self.wire_bytes += out.len();
+            if !deliver(&out) {
+                continue;
+            }
             let mut at = 0;
             while at < out.len() {
                 let header = packet::parse(&out, at).unwrap();
