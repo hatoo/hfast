@@ -233,9 +233,11 @@ fn small_grants_interleave_connection_credit_pto_and_late_original_ack() {
             assert!(conn.send_credit.blocked.contains(&0));
             conn.on_frame(&frame::Frame::MaxData(initial + end as u64), Space::Data)
                 .unwrap();
-            assert_eq!(conn.ready, [0]);
+            assert!(conn.ready.is_empty());
+            assert!(conn.wants_send(), "a grant alone must wake packet output");
             grant(&mut conn, 0, end as u64);
-            assert_eq!(conn.ready, [0]);
+            assert!(conn.ready.is_empty());
+            assert!(conn.send_credit.blocked.contains(&0));
             let (original, plain) = send_data(&mut conn);
             let expected = [(
                 0,

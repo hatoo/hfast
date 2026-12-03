@@ -67,25 +67,20 @@ fn connection_grants_preserve_fields_gates_and_stale_blocked_entries() {
                     sent: 3,
                     send_limit: 13,
                 };
-                let mut expected = fields(req);
+                let expected = fields(req);
                 conn.ready = vec![24];
                 if mask & 32 != 0 {
                     conn.ready.push(8);
                 }
-                let mut ready = conn.ready.clone();
+                let ready = conn.ready.clone();
                 conn.send_credit.blocked.clear();
                 if blocked {
                     conn.send_credit.blocked.insert(8);
                 }
-                let wake = incoming > 7 && blocked;
-                if wake && mask & (2 | 4 | 8 | 32) == 2 {
-                    expected.1[5] = true;
-                    ready.push(8);
-                }
                 grant(&mut conn, incoming);
                 assert_eq!(fields(conn.stream_mut(8).unwrap()), expected);
                 assert_eq!(conn.ready, ready);
-                assert_eq!(conn.send_credit.blocked.contains(&8), blocked && !wake);
+                assert_eq!(conn.send_credit.blocked.contains(&8), blocked);
                 assert_eq!(conn.send_credit.available(), incoming.max(7) - 3);
                 // Reblocking after a grant must survive duplicates and older grants.
                 conn.send_credit.blocked.insert(8);
@@ -105,7 +100,7 @@ fn connection_grants_preserve_fields_gates_and_stale_blocked_entries() {
 }
 
 #[test]
-fn connection_grants_enqueue_sorted_populations_after_existing_ready_entries() {
+fn connection_grants_leave_populations_parked_until_packet_construction() {
     for count in [0, 1, 16, 511, 512, 513, 1024] {
         for stride in [1, 3] {
             let mut conn = connection();
@@ -123,14 +118,12 @@ fn connection_grants_enqueue_sorted_populations_after_existing_ready_entries() {
             let existing = 4092 * 4;
             conn.stream_mut(existing).unwrap().queued = true;
             conn.ready.push(existing);
-            let expected: Vec<_> = std::iter::once(existing)
-                .chain((0..count).map(|n| n * stride * 4))
-                .collect();
+            let expected = vec![existing];
             grant(&mut conn, 1);
             assert_eq!(conn.ready, expected);
-            assert!(conn.send_credit.blocked.is_empty());
+            assert_eq!(conn.send_credit.blocked.len(), count as usize);
             for n in 0..count {
-                assert!(conn.stream_mut(n * stride * 4).unwrap().queued);
+                assert!(!conn.stream_mut(n * stride * 4).unwrap().queued);
             }
             grant(&mut conn, 1);
             grant(&mut conn, 2);
@@ -167,17 +160,12 @@ fn repeated_connection_grants_preserve_bytes_fin_order_and_retirement() {
                 while received < slots * RESPONSE.len() {
                     let amount = step.min(slots * RESPONSE.len() - received);
                     let limit = conn.send_credit.sent + amount as u64;
-                    // Derive wake order from received bytes, independently of
-                    // the blocked set's contents or iteration order.
-                    let expected_ready: Vec<_> = seen
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, bytes)| **bytes < RESPONSE.len())
-                        .map(|(n, _)| ((wave * slots + n) * 4) as u64)
-                        .collect();
                     grant(&mut conn, limit);
-                    assert_eq!(conn.ready, expected_ready);
-                    assert!(conn.send_credit.blocked.is_empty());
+                    assert!(conn.ready.is_empty());
+                    assert_eq!(
+                        conn.send_credit.blocked.len(),
+                        seen.iter().filter(|&&n| n < RESPONSE.len()).count()
+                    );
                     grant(&mut conn, limit);
                     body.clear();
                     let pn = conn.spaces[Space::Data as usize].next_pn;
@@ -256,7 +244,7 @@ fn wrapped_sparse_connection_wakeup_keeps_existing_ready_and_stream_credit() {
     .unwrap();
     let limit = conn.send_credit.sent + 4 * RESPONSE.len() as u64;
     grant(&mut conn, limit);
-    assert_eq!(conn.ready, [28, 20, 40, 48]);
+    assert_eq!(conn.ready, [28]);
     let (pn, plain) = send_data(&mut conn);
     assert_eq!(
         responses(&plain).iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -271,6 +259,172 @@ fn wrapped_sparse_connection_wakeup_keeps_existing_ready_and_stream_credit() {
 
 fn conn_initial() -> u64 {
     CONTROL_PRELUDE.len() as u64
+}
+
+#[test]
+fn grant_only_wakeup_waits_for_exact_packet_room_and_spends_one_turn() {
+    for slots in [1, 32, 512] {
+        let mut conn = settled();
+        conn.max_streams_bidi = 1024;
+        conn.streams_credit.told = 1024;
+        for n in 0..slots {
+            conn.on_stream(n * 4, 0, b"x", true).unwrap();
+        }
+        let mut body = Vec::new();
+        conn.write_data(&mut body, 1200, 100);
+        assert!(body.is_empty());
+        assert!(!conn.wants_send());
+        let before = conn.send_credit.sent;
+        grant(&mut conn, before + 1);
+        assert!(conn.wants_send());
+        assert!(conn.ready.is_empty());
+        let last = (slots - 1) * 4;
+        // Explicit type, ID, offset, length, and one response byte.
+        let need = 4 + if last < 64 { 1 } else { 2 };
+        body.push(frame::PING as u8);
+        for room in [0, 1, need] {
+            conn.write_data(&mut body, room, 101);
+            assert_eq!(body, [frame::PING as u8]);
+            assert_eq!(conn.send_credit.blocked.len(), slots as usize);
+            assert!(conn.ready.is_empty());
+            assert_eq!(conn.send_credit.sent, before);
+        }
+        conn.write_data(&mut body, need + 1, 101);
+        assert_eq!(responses(&body), [(last, 0, RESPONSE[..1].to_vec(), false)]);
+        assert_eq!(conn.send_credit.sent, before + 1);
+        assert!(conn.ready.is_empty());
+        assert_eq!(conn.send_credit.blocked.len(), slots as usize);
+        assert!(!conn.wants_send());
+    }
+}
+
+#[test]
+fn ack_in_the_same_grant_batch_does_not_eagerly_wake_fresh_waiters() {
+    let mut conn = settled();
+    for id in (0..32).map(|n| n * 4) {
+        conn.on_stream(id, 0, b"x", true).unwrap();
+    }
+    conn.write_data(&mut Vec::new(), 1200, 100);
+    grant(&mut conn, conn_initial() + 1);
+    let (pn, plain) = send_data(&mut conn);
+    assert_eq!(responses(&plain), [(124, 0, RESPONSE[..1].to_vec(), false)]);
+    grant(&mut conn, conn_initial() + 2);
+    acknowledge(&mut conn, Space::Data, &[(pn, pn)]);
+    assert!(conn.ready.is_empty());
+    assert_eq!(conn.send_credit.blocked.len(), 32);
+    assert!(conn.wants_send());
+    let (_, plain) = send_data(&mut conn);
+    assert_eq!(
+        responses(&plain),
+        [(124, 1, RESPONSE[1..2].to_vec(), false)]
+    );
+    assert_eq!(conn.send_credit.sent, conn_initial() + 2);
+}
+
+#[test]
+fn late_ack_after_activation_reparks_fresh_bytes_without_losing_a_wakeup() {
+    let mut conn = settled();
+    conn.on_stream(0, 0, b"x", true).unwrap();
+    grant(&mut conn, conn_initial() + 1);
+    let (original, _) = send_data(&mut conn);
+    conn.on_timeout(conn.timeout().unwrap());
+    assert_eq!(conn.ready, [0]);
+    grant(&mut conn, conn_initial() + 2);
+    conn.activate_response(0, 1200);
+    assert!(conn.send_credit.blocked.is_empty());
+    conn.on_stream(4, 0, b"x", true).unwrap();
+    let mut body = Vec::new();
+    conn.write_data(&mut body, 5, 100);
+    assert_eq!(responses(&body), [(4, 0, RESPONSE[..1].to_vec(), false)]);
+    assert_eq!(conn.ready, [0], "recovery still needs packet room");
+    acknowledge(&mut conn, Space::Data, &[(original, original)]);
+    assert!(conn.ready.is_empty(), "late original ACK cancels the retry");
+    assert!(conn.send_credit.blocked.contains(&0));
+    grant(&mut conn, conn_initial() + 2 * RESPONSE.len() as u64);
+    body.clear();
+    conn.write_data(&mut body, 1200, 101);
+    assert_eq!(
+        responses(&body),
+        [
+            (4, 1, RESPONSE[1..].to_vec(), true),
+            (0, 1, RESPONSE[1..].to_vec(), true),
+        ]
+    );
+    assert_eq!(
+        conn.send_credit.sent,
+        conn_initial() + 2 * RESPONSE.len() as u64
+    );
+}
+
+#[test]
+fn activation_keeps_request_gates_and_unique_ready_membership() {
+    for mask in 0..64 {
+        let mut conn = settled();
+        let req = conn.stream_mut(0).unwrap();
+        *req = Request {
+            answered: mask & 1 != 0,
+            stopped: mask & 2 != 0,
+            send_done: mask & 4 != 0,
+            queued: mask & 8 != 0,
+            fin: mask & 16 != 0,
+            partial: mask & 32 != 0,
+            sent: 3,
+            send_limit: 13,
+            ..Request::default()
+        };
+        let before = fields(req);
+        if mask & 8 != 0 {
+            conn.ready.push(0);
+        }
+        conn.send_credit.blocked.insert(0);
+        grant(&mut conn, conn_initial() + 1);
+        conn.activate_response(0, 1200);
+        let after = fields(conn.stream_mut(0).unwrap());
+        let mut expected = before;
+        if mask & (1 | 2 | 4 | 8) == 1 {
+            expected.1[5] = true;
+        }
+        assert_eq!(after, expected);
+        assert_eq!(conn.ready.len(), usize::from(expected.1[5]));
+        assert!(conn.send_credit.blocked.is_empty());
+        assert_eq!(conn.send_credit.sent, conn_initial());
+    }
+}
+
+#[test]
+fn finite_competing_arrivals_preserve_all_bytes_and_final_tail_retirement() {
+    let mut conn = settled();
+    let mut seen = [0; 33];
+    let mut body = Vec::new();
+    conn.on_stream(0, 0, b"x", true).unwrap();
+    for turn in 0..33 * RESPONSE.len() {
+        let pn = 100 + turn as u64;
+        if turn < 32 {
+            conn.on_stream((turn as u64 + 1) * 4, 0, b"x", true)
+                .unwrap();
+        }
+        grant(&mut conn, conn_initial() + turn as u64 + 1);
+        body.clear();
+        conn.write_data(&mut body, 1200, pn);
+        let parts = responses(&body);
+        assert_eq!(parts.len(), 1);
+        let (id, offset, data, fin) = &parts[0];
+        let i = *id as usize / 4;
+        assert_eq!(*offset as usize, seen[i]);
+        assert_eq!(data, &RESPONSE[seen[i]..seen[i] + 1]);
+        seen[i] += 1;
+        assert_eq!(*fin, seen[i] == RESPONSE.len());
+        conn.spaces[Space::Data as usize].next_pn = pn + 1;
+        acknowledge(&mut conn, Space::Data, &[(pn, pn)]);
+    }
+    assert_eq!(seen, [RESPONSE.len(); 33]);
+    assert_eq!(
+        (conn.finished, conn.base_stream, conn.data_seen),
+        (33, 33, 33)
+    );
+    assert!(conn.ready.is_empty() && conn.send_credit.blocked.is_empty());
+    assert!(conn.send_credit.responses.is_empty() && conn.streams.is_empty());
+    assert!(conn.timeout().is_none());
 }
 
 #[test]

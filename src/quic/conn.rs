@@ -1213,6 +1213,7 @@ impl Connection {
             return close.pending;
         }
         !self.ready.is_empty()
+            || self.credit_sendable()
             || self.resets.iter().any(|reset| reset.flight.pending)
             || self.path_response.is_some()
             || (!self.tls.is_handshaking() && self.handshake_done.pending)
@@ -1308,7 +1309,11 @@ impl Connection {
         }
         // Answers, as many as the packet holds. They go out newest first,
         // which costs nothing: every one of them is the same answer.
-        while let Some(&id) = self.ready.last() {
+        loop {
+            self.activate_response(body.len(), body_room);
+            let Some(&id) = self.ready.last() else {
+                break;
+            };
             let available = self.send_credit.available();
             let Some(req) = self.stream_mut(id) else {
                 self.ready.pop();

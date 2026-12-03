@@ -179,8 +179,40 @@ impl Connection {
             return;
         }
         self.send_credit.limit = limit;
-        while let Some(id) = self.send_credit.blocked.pop_first() {
-            self.queue_response(id);
+    }
+
+    pub(super) fn credit_sendable(&self) -> bool {
+        !self.send_credit.blocked.is_empty() && self.send_credit.available() > 0
+    }
+
+    /// Wake only the next response that can use this packet's credit and room.
+    /// Popping the largest ID preserves the old sorted wakeup's newest-first
+    /// wire order without repeatedly draining and rebuilding the unsent tail.
+    pub(super) fn activate_response(&mut self, used: usize, room: usize) {
+        let available = self.send_credit.available();
+        if available == 0 || used >= room {
+            return;
+        }
+        while let Some(&id) = self.send_credit.blocked.last() {
+            if let Some(req) = self.stream_mut(id)
+                && req.answered
+                && !req.stopped
+                && !req.send_done
+                && !req.queued
+                && req.sent < req.send_limit
+            {
+                let fresh = u64::from(req.send_limit - req.sent).min(available) as usize;
+                let need = frame::stream_overhead(id, u64::from(req.sent), fresh) + fresh;
+                if need > room - used {
+                    return;
+                }
+                self.send_credit.blocked.pop_last();
+                self.queue_response(id);
+                return;
+            }
+            // Cancellation normally removes waiters immediately. A response
+            // already queued for recovery needs no second ready entry.
+            self.send_credit.blocked.pop_last();
         }
     }
 
@@ -256,7 +288,7 @@ impl Connection {
     }
 
     /// At most one ready entry per response. Stream-blocked responses await
-    /// their own grant; only connection-blocked IDs are visited on MAX_DATA.
+    /// their own grant; connection-blocked IDs activate during packet output.
     pub(super) fn write_partial_response(
         &mut self,
         id: u64,
@@ -346,11 +378,19 @@ impl Connection {
                 self.send_credit.blocked.remove(&id);
                 return false;
             }
-            let sendable = fragments.pending() || (req.sent < req.send_limit && available > 0);
+            let sendable = fragments.pending()
+                || (req.sent < req.send_limit
+                    && available > 0
+                    && !self.send_credit.blocked.contains(&id));
             if sendable && !req.queued {
                 req.queued = true;
                 self.ready.push(id);
             } else if !sendable {
+                // A late ACK can cancel recovery after activation removed this
+                // waiter and another response consumed the remaining credit.
+                if req.queued && req.sent < req.send_limit {
+                    self.send_credit.blocked.insert(id);
+                }
                 req.queued = false;
             }
             true
