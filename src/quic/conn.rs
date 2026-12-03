@@ -1650,6 +1650,7 @@ pub(super) mod tests {
     mod stream_credit;
     mod stream_table;
     mod tls_tickets;
+    mod unsent_recovery;
 
     fn connection() -> Connection {
         connection_and_client().0

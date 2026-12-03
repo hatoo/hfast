@@ -268,8 +268,25 @@ impl Connection {
         let StreamSlot::Active(req) = &mut self.streams[i] else {
             unreachable!()
         };
-        req.partial = true;
         let available = self.send_credit.available();
+        // A response with no transmitted bytes has nothing to recover. Keep
+        // it on the ordinary path until its first range can actually fit;
+        // a later full grant can still send it without fragment storage.
+        if req.sent == 0 {
+            let fresh = u64::from(req.send_limit).min(available) as usize;
+            if fresh == 0 {
+                req.queued = false;
+                self.ready.pop();
+                if req.send_limit > 0 {
+                    self.send_credit.blocked.insert(id);
+                }
+                return false;
+            }
+            if body.len() + frame::stream_overhead(id, 0, fresh) + fresh > room {
+                return true;
+            }
+        }
+        req.partial = true;
         let fragments = self.send_credit.responses.entry(id).or_default();
         let before = req.sent;
         let full = fragments.write(
