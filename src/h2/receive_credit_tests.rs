@@ -91,8 +91,10 @@ fn every_split_waits_for_complete_payload_before_returning_credit() {
 #[test]
 fn complete_overrun_queues_goaway_and_preserves_prior_output() {
     let mut conn = fresh();
-    conn.receive_uncredited = 32_767;
-    let wire = frame(DATA, 0, 1, &[0; 32_769]);
+    // Exercise the defensive ledger check directly. Normal batching keeps
+    // this below 32,768; oversized frames now fail before payload accounting.
+    conn.receive_uncredited = 49_152;
+    let wire = frame(DATA, 0, 1, &[0; 16_384]);
     let mut out = vec![42];
     assert_eq!(conn.drive(&wire[..wire.len() - 1], &mut out), Some(0));
     assert_eq!(out, [42]);
@@ -103,7 +105,7 @@ fn complete_overrun_queues_goaway_and_preserves_prior_output() {
         [&[42][..], &frame(GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 3])].concat()
     );
     assert!(conn.is_closing());
-    assert_eq!(conn.receive_uncredited, 32_767);
+    assert_eq!(conn.receive_uncredited, 49_152);
     // Once closing, no subsequent input can generate more credit or responses.
     assert!(deliver(&mut conn, &frame(DATA, 0, 1, &[0; 16_384])).is_empty());
 }
@@ -111,11 +113,11 @@ fn complete_overrun_queues_goaway_and_preserves_prior_output() {
 #[test]
 fn exact_remaining_receive_window_is_allowed() {
     let mut conn = fresh();
-    conn.receive_uncredited = 32_767;
-    // Larger frames retain the parser's existing size tolerance. The receive
-    // ledger still distinguishes an exact window from a one-byte overrun.
+    // Synthetic ledger state pairs with the defensive overrun test above,
+    // using a legal frame size for both sides of the boundary.
+    conn.receive_uncredited = 49_151;
     assert_eq!(
-        deliver(&mut conn, &frame(DATA, 0, 1, &[0; 32_768])),
+        deliver(&mut conn, &frame(DATA, 0, 1, &[0; 16_384])),
         grant(65_535)
     );
     assert!(!conn.is_closing());

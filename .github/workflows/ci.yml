@@ -77,6 +77,18 @@ jobs:
           python benchmarks/tcp-mixed-receive-check.py target/release/hfast --threads 2
       - name: HTTP/2 request header continuations
         run: python benchmarks/h2-continuation-check.py target/release/hfast
+      - name: HTTP/2 incoming frame limits and complete GOAWAY drain
+        run: |
+          python -m unittest discover -s benchmarks -p test_h2_frame_size.py -v
+          python benchmarks/h2-frame-size-check.py target/release/hfast --output "$RUNNER_TEMP/h2-frame-size-t1.json"
+          python benchmarks/h2-frame-size-check.py target/release/hfast --threads 2 --output "$RUNNER_TEMP/h2-frame-size-t2.json"
+      - name: Preserve HTTP/2 frame-limit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h2-frame-size
+          path: ${{ runner.temp }}/h2-frame-size-*.json
+          retention-days: 7
       - name: HTTP/2 field blocks, pipelined native accounting and failure oracles
         run: |
           python -m unittest discover -s benchmarks -p test_h2_field_report.py -v

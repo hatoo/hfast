@@ -23,7 +23,8 @@ the uploaded bytes, so the server's early response cannot be mistaken for
 completion of the upload. Cases cover a 1 MiB body followed by 17 more streams
 on the same connection, exact credit boundaries, padding-only and single-byte
 DATA, blocked response stream and connection windows, fragmented delivery,
-delayed final payload bytes, EOF with queued credit, and malformed/overrun DATA.
+delayed final payload bytes, EOF with queued credit, malformed DATA, and oversized
+DATA rejected immediately after the nine-byte header without granting credit.
 Existing `h2-data-check.py` additionally covers CONTINUATION interleaving and
 large response backlogs at EOF. Both TCP worker configurations run in CI.
 
@@ -31,8 +32,11 @@ The old implementation fails the credit oracle. Comparing its stall with a
 progressing server is correctness evidence, not a throughput measurement.
 The existing generous per-stream limit (2^31-1 bytes) is unchanged; this fix
 does not add per-stream receive bookkeeping or otherwise expand stream-state
-validation. The parser's existing tolerance for oversized DATA remains; the
-overrun oracle checks the connection ledger independently of that limitation.
+validation. Incoming frames are limited to the default 16 KiB, independently of
+peer settings. Legal fragmented uploads still receive exact batched credit.
+The defensive connection-window overrun and exact-boundary checks are also tested
+with synthetic ledger state in Rust; normal credit batching keeps the outstanding
+count below 32 KiB.
 
 Protocol basis: [RFC 9113 DATA accounting](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.1)
 and [flow-control windows](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1).
