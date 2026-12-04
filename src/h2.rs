@@ -11,6 +11,9 @@ use std::collections::VecDeque;
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 const FRAME_HEADER_LEN: usize = 9;
+// SERVER_SETTINGS does not advertise a larger incoming maximum. Peer settings
+// constrain our responses, not the frames we accept (RFC 9113 Section 4.2).
+const MAX_FRAME_PAYLOAD: usize = 16_384;
 
 const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
@@ -132,6 +135,9 @@ impl Conn {
             // the fourth, so one 32-bit load carries both
             let head = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
             let len = (head >> 8) as usize;
+            if len > MAX_FRAME_PAYLOAD {
+                return self.fail(out, buf.len(), FRAME_SIZE_ERROR);
+            }
             let kind = head as u8;
             let flags = h[4];
             let end = FRAME_HEADER_LEN + len;
@@ -552,6 +558,9 @@ mod continuation_tests;
 
 #[cfg(test)]
 mod flow_control_tests;
+
+#[cfg(test)]
+mod frame_size_tests;
 
 #[cfg(test)]
 mod receive_credit_tests;

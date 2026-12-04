@@ -194,6 +194,16 @@ fn h2_receive_buffers_wait_while_a_send_borrows_the_output_vector() {
 
 #[test]
 fn protocol_error_drains_partial_output_and_goaway_before_cancelling_h2_receive() {
+    error_drains_partial_output_and_goaway(&frame(8, 0, 0, &[0; 4]), 1);
+}
+
+#[test]
+fn oversized_header_drains_partial_output_and_goaway_before_cancelling_h2_receive() {
+    // A maximum 24-bit length declaration, with no payload supplied.
+    error_drains_partial_output_and_goaway(&[255, 255, 255, 1, 5, 0, 0, 7, 209], 6);
+}
+
+fn error_drains_partial_output_and_goaway(invalid: &[u8], error: u8) {
     let mut worker = Worker::new(ring(2));
     let (key, mut peer) = h2_pair(&mut worker);
     let fd = worker.socket(key).unwrap().fd.as_raw_fd();
@@ -216,11 +226,10 @@ fn protocol_error_drains_partial_output_and_goaway_before_cancelling_h2_receive(
         input.extend_from_slice(&frame(1, 5, stream, b"\x82\x84\x86"));
         expected.extend_from_slice(&h2_response(stream));
     }
-    // Zero connection credit is a protocol error. A subsequent request must
-    // never create a response after the ordered GOAWAY.
-    input.extend_from_slice(&frame(8, 0, 0, &[0; 4]));
+    // A subsequent request must never create a response after the GOAWAY.
+    input.extend_from_slice(invalid);
     input.extend_from_slice(&frame(1, 5, 2001, b"\x82\x84\x86"));
-    expected.extend_from_slice(&frame(7, 0, 0, &[0, 0, 7, 207, 0, 0, 0, 1]));
+    expected.extend_from_slice(&frame(7, 0, 0, &[0, 0, 7, 207, 0, 0, 0, error]));
     peer.write_all(&input).unwrap();
     until(&mut worker, |w| w.sockets.get(key).unwrap().closing());
     let socket = worker.socket(key).unwrap();

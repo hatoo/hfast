@@ -101,7 +101,7 @@ def boundaries_and_padding(port, fragmented):
         # mint request credit. The 9-byte DATA header is never charged either.
         peer.client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
         peer.grant(13)
-        peer.exchange(flow.frame(0xff, 0, bytes(32768)))
+        peer.exchange(flow.frame(0xff, 0, bytes(16384)) * 2)
         assert accounting(peer, sent) == sent
         peer.client.send_data(stream, b"", end_stream=True)
         peer.exchange()
@@ -203,7 +203,7 @@ def overrun_and_invalid(port, fragmented, case):
         peer.exchange()
         assert peer.window_updates == []
         wire, error = {
-            "overrun": (flow.frame(0, stream, bytes(32769)), 3),
+            "oversized": (flow.frame(0, stream, bytes(32769))[:9], 6),
             "stream-zero": (flow.frame(0, 0, b"x"), 1),
             "padding": (flow.frame(0, stream, b"\x02\x00", flags=8), 1),
             "missing-pad-length": (flow.frame(0, stream, b"", flags=8), 6),
@@ -247,7 +247,7 @@ def main():
             results += [delayed_credit_and_eof(port, fragmented) for fragmented in [False, True]]
             results += [overrun_and_invalid(port, fragmented, case)
                         for fragmented in [False, True]
-                        for case in ["overrun", "stream-zero", "padding", "missing-pad-length"]]
+                        for case in ["oversized", "stream-zero", "padding", "missing-pad-length"]]
             print(json.dumps(results, indent=2))
         finally:
             server.terminate()

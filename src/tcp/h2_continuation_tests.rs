@@ -112,3 +112,39 @@ fn credit_error_preserves_queued_output_until_tcp_finishes_writing() {
         assert_eq!(conn.out_off, saved.len() - 3);
     }
 }
+
+#[test]
+fn oversized_header_is_rejected_across_every_preface_and_header_split() {
+    let mut invalid = frame(1, 5, 3, b"");
+    invalid[..3].copy_from_slice(&[0, 64, 1]); // 16,385 bytes, no payload.
+    let input = [
+        h2::PREFACE.to_vec(),
+        frame(4, 0, 0, b""),
+        frame(1, 5, 1, b"\x82\x86\x84"),
+        invalid,
+    ]
+    .concat();
+    let suffix = [
+        frame(1, 4, 1, b"\x88\x0f\x10\x0atext/plain\x0f\x0d\x02\x31\x33"),
+        frame(0, 1, 1, b"Hello, World!"),
+        frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 6]),
+    ]
+    .concat();
+    for split in 0..=input.len() {
+        let mut conn = Conn::new();
+        assert!(consume(&mut conn, &input[..split]));
+        if split < input.len() {
+            assert!(!matches!(&conn.proto, Proto::H2(h2) if h2.is_closing()));
+        }
+        assert!(consume(&mut conn, &input[split..]));
+        assert!(conn.inbuf.is_empty(), "split {split}");
+        assert!(matches!(&conn.proto, Proto::H2(h2) if h2.is_closing()));
+        assert!(conn.outbuf.ends_with(&suffix));
+        let saved = conn.outbuf.clone();
+        conn.out_off = saved.len() - 3;
+        assert!(consume(&mut conn, &[0; 16_384]));
+        assert!(conn.inbuf.is_empty());
+        assert_eq!(conn.outbuf, saved);
+        assert_eq!(conn.out_off, saved.len() - 3);
+    }
+}
