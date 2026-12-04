@@ -222,6 +222,11 @@ impl Conn {
                         return self.fail(out, buf.len(), FRAME_SIZE_ERROR);
                     }
                     if flags & FLAG_ACK_OR_END_STREAM == 0 {
+                        let mut initial_window = self.initial_window;
+                        let mut min_window = initial_window;
+                        let mut max_window = initial_window;
+                        let mut increased = false;
+                        let mut error = None;
                         for setting in payload.as_chunks::<6>().0 {
                             let id = u16::from_be_bytes([setting[0], setting[1]]);
                             let value = u32::from_be_bytes(setting[2..].try_into().unwrap());
@@ -231,38 +236,52 @@ impl Conn {
                                 }
                                 4 => {
                                     if value > MAX_WINDOW {
-                                        return self.fail(out, buf.len(), FLOW_CONTROL_ERROR);
+                                        error = Some(FLOW_CONTROL_ERROR);
+                                        break;
                                     }
-                                    // An unchanged limit cannot affect any stream's
-                                    // credit. Still process later settings and ACK
-                                    // this frame, without walking the pending queue.
-                                    if value == self.initial_window {
-                                        continue;
-                                    }
-                                    let delta = value as i32 - self.initial_window as i32;
-                                    for response in &mut self.pending {
-                                        if response.sent as usize == BODY.len() {
-                                            continue;
-                                        }
-                                        let Some(window) = response.window.checked_add(delta)
-                                        else {
-                                            return self.fail(out, buf.len(), FLOW_CONTROL_ERROR);
-                                        };
-                                        response.window = window;
-                                    }
-                                    self.initial_window = value;
-                                    if delta > 0 {
-                                        self.resume_at = 0;
-                                    }
+                                    increased |= value > initial_window;
+                                    initial_window = value;
+                                    min_window = min_window.min(value);
+                                    max_window = max_window.max(value);
                                 }
                                 2 if value > 1 => {
-                                    return self.fail(out, buf.len(), PROTOCOL_ERROR);
+                                    error = Some(PROTOCOL_ERROR);
+                                    break;
                                 }
                                 5 if !(16_384..=16_777_215).contains(&value) => {
-                                    return self.fail(out, buf.len(), PROTOCOL_ERROR);
+                                    error = Some(PROTOCOL_ERROR);
+                                    break;
                                 }
                                 _ => {}
                             }
+                        }
+                        if min_window != max_window {
+                            // No DATA is sent between entries. Each intermediate
+                            // credit is the original credit plus (value - original
+                            // limit), so checking both extrema preserves every
+                            // signed overflow while visiting the queue just once.
+                            // Including the original limit keeps these bounds in i32.
+                            let lower = i32::MIN - (min_window as i32 - self.initial_window as i32);
+                            let upper = i32::MAX - (max_window as i32 - self.initial_window as i32);
+                            let delta = initial_window as i32 - self.initial_window as i32;
+                            for response in &mut self.pending {
+                                if response.sent as usize == BODY.len() {
+                                    continue;
+                                }
+                                if !(lower..=upper).contains(&response.window) {
+                                    return self.fail(out, buf.len(), FLOW_CONTROL_ERROR);
+                                }
+                                response.window += delta;
+                            }
+                        }
+                        self.initial_window = initial_window;
+                        if increased {
+                            self.resume_at = 0;
+                        }
+                        // An overflow in the valid prefix precedes a later invalid
+                        // setting. Failed connections discard all pending state.
+                        if let Some(error) = error {
+                            return self.fail(out, buf.len(), error);
                         }
                         out.extend_from_slice(SETTINGS_ACK);
                         self.resume(out);
@@ -567,6 +586,9 @@ mod receive_credit_tests;
 
 #[cfg(test)]
 mod header_table_tests;
+
+#[cfg(test)]
+mod settings_fold_tests;
 
 #[cfg(test)]
 mod tests {

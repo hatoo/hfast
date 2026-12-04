@@ -732,13 +732,75 @@ def unchanged_settings(port, fragmented):
         peer.close()
 
 
+def folded_settings(port, fragmented):
+    peer = Peer(port, initial=5, fragmented=fragmented)
+    try:
+        streams = [peer.request() for _ in range(64)]
+        peer.exchange()
+        peer.client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+        peer.exchange()
+        cancelled = streams[1::7]
+        active = [s for s in streams if s not in cancelled]
+        for stream in cancelled:
+            peer.client.reset_stream(stream)
+        peer.exchange()
+        for values in [[1, 0] * 1024, [0x7fffffff, 0, 7, 0], [7, 0, 13]]:
+            # Register the final window with hyper-h2. All entries share one
+            # frame, so intermediate credit must not emit any response DATA.
+            peer.client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: values[-1]})
+            queued = peer.client.data_to_send()
+            assert len(queued) == 15 and queued[3] == 4
+            payload = b"".join(b"\x00\x04" + n.to_bytes(4, "big") for n in values)
+            before = peer.settings_acks
+            peer.exchange(extra=frame(4, 0, payload))
+            assert peer.settings_acks == before + 1
+            for stream in active:
+                peer.expect(stream, 13 if values[-1] == 13 else 5, values[-1] == 13)
+        assert peer.client.inbound_flow_control_window == 65535 - 5 * 64 - 8 * len(active)
+        return {"case": "folded-settings", "fragmented": fragmented,
+                "replies": len(active), "cancelled": len(cancelled), "settings_acks": peer.settings_acks}
+    finally:
+        peer.close()
+
+
+def folded_settings_errors(port, fragmented):
+    results = []
+    for invalid_first in [False, True]:
+        peer = Peer(port, fragmented=fragmented)
+        try:
+            # Exhaust connection credit and leave one partial response pending.
+            streams = []
+            for offset in range(0, 5042, 128):
+                streams.extend(peer.request() for _ in range(min(128, 5042 - offset)))
+                peer.exchange()
+            for stream in streams[:-1]:
+                peer.expect(stream, 13, True)
+            peer.expect(streams[-1], 2)
+            assert peer.client.inbound_flow_control_window == 0
+            peer.client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+            peer.exchange()
+            peer.grant(0x7fffffff, streams[-1])  # pending credit is now MAX - 2
+            peer.exchange()
+            peer.expect(streams[-1], 2)
+            change = b"\x00\x04" + (3).to_bytes(4, "big")
+            back = b"\x00\x04" + bytes(4)
+            invalid = b"\x00\x02" + (2).to_bytes(4, "big")
+            payload = invalid + change + back if invalid_first else change + back + invalid
+            peer.exchange(extra=frame(4, 0, payload), expected_error=1 if invalid_first else 3)
+            results.append({"invalid_first": invalid_first, "goaway": 1 if invalid_first else 3,
+                            "replies": 5041, "partial_bytes": 2})
+        finally:
+            peer.close()
+    return {"case": "folded-settings-errors", "fragmented": fragmented, "results": results}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--case", choices=["stream-zero", "connection", "settings",
                                           "header-table", "header-table-order", "header-table-pending", "header-table-backpressure",
                                           "invalid", "pending-queue", "connection-trickle", "sparse-readiness", "appended-blocked", "backpressure",
-                                          "unchanged-settings", "all"], default="all")
+                                          "unchanged-settings", "folded-settings", "folded-settings-errors", "all"], default="all")
     args = parser.parse_args()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -767,6 +829,8 @@ def main():
                       "sparse-readiness": sparse_readiness,
                       "appended-blocked": appended_blocked,
                       "unchanged-settings": unchanged_settings,
+                      "folded-settings": folded_settings,
+                      "folded-settings-errors": folded_settings_errors,
                       "backpressure": backpressure}
             results = [check(port, fragmented) for name, check in checks.items()
                        if args.case in [name, "all"]
