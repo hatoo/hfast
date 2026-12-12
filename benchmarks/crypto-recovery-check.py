@@ -90,7 +90,7 @@ async def check(port, relay, cid_length):
         )
 
 
-async def main(binary, cid_length):
+async def main(binary, cid_length, *extra_args):
     # Ephemeral loopback ports avoid collisions with other benchmark servers.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -102,7 +102,7 @@ async def main(binary, cid_length):
     server = None
     try:
         server = subprocess.Popen(
-            [binary, "--threads", "1", "--tcp", "0", "--quic", str(server_port)],
+            [binary, "--threads", "1", "--tcp", "0", "--quic", str(server_port), *extra_args],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -120,3 +120,6 @@ async def main(binary, cid_length):
 if __name__ == "__main__":
     for cid_length in (0, 8, 20):
         asyncio.run(main(sys.argv[1], cid_length))
+    # Empty nonblocking receives must still allow handshake recovery.
+    print("Checking recovery with --quic-busy-poll", flush=True)
+    asyncio.run(main(sys.argv[1], 8, "--quic-busy-poll"))

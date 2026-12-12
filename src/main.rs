@@ -22,6 +22,7 @@ fn main() {
     let mut quic_port = DEFAULT_QUIC;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut max_streams = DEFAULT_MAX_STREAMS;
+    let mut quic_busy_poll = false;
     let mut udp_receive_buffer = 0;
 
     let mut args = std::env::args().skip(1);
@@ -36,6 +37,7 @@ fn main() {
             "--quic" => quic_port = value() as u16,
             "--threads" => threads = value(),
             "--max-streams" => max_streams = value() as u32,
+            "--quic-busy-poll" => quic_busy_poll = true,
             "--udp-receive-buffer" => {
                 udp_receive_buffer = value();
                 if udp_receive_buffer > sys::MAX_UDP_RECEIVE_BUFFER as usize {
@@ -58,6 +60,7 @@ fn main() {
                 threads,
                 max_streams,
                 udp_receive_buffer as libc::c_int,
+                quic_busy_poll,
             )
         }));
     }
@@ -84,7 +87,7 @@ fn main() {
 fn usage() -> ! {
     eprintln!(
         "usage: hfast [--tcp PORT] [--quic PORT] [--threads N] [--max-streams N]\n\
-         [--udp-receive-buffer BYTES]\n\
+         [--udp-receive-buffer BYTES] [--quic-busy-poll]\n\
          \n\
          HTTP/1.1 and HTTP/2 (cleartext, told apart by the client's first\n\
          bytes) share the TCP port; HTTP/3 has the UDP one. A port of 0\n\
@@ -95,6 +98,10 @@ fn usage() -> ! {
          flight. Raising it costs server CPU per request, so raise it only to\n\
          what the load generator actually asks for; leaving it below that\n\
          measures this limit instead.\n\
+         \n\
+         --quic-busy-poll continuously polls each HTTP/3 worker's UDP socket.\n\
+         This can reduce wakeup latency but keeps a CPU busy per worker even\n\
+         when idle. TCP workers are unaffected.\n\
          \n\
          --udp-receive-buffer requests up to 4194304 bytes per QUIC worker;\n\
          0 keeps the host default. Linux doubles the request and may cap it.\n\

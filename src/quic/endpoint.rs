@@ -26,6 +26,9 @@ const MIN_INITIAL: usize = 1200;
 /// How many datagrams may go by before the timers are looked at
 const TICK_EVERY: u32 = 2048;
 
+/// Check timers this often when no datagrams arrive.
+const IDLE_TICK: Duration = Duration::from_millis(5);
+
 /// A client that has said nothing for this long is forgotten. It matches the
 /// idle timeout the transport parameters promise.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,16 +58,26 @@ impl Endpoint {
         }
     }
 
-    pub fn run(&mut self) {
-        let mut batch = ReceiveBatch::new();
-        // Short enough that a connection waiting on a lost packet does not
-        // wait on the socket as well, long enough that a quiet server is not
-        // spinning
-        let _ = self.socket.set_read_timeout(Some(Duration::from_millis(5)));
-        let mut since_tick = 0u32;
+    pub fn run(&mut self, busy_poll: bool) {
+        let mut batch = ReceiveBatch::new(busy_poll);
+        if !busy_poll {
+            let _ = self.socket.set_read_timeout(Some(IDLE_TICK));
+        }
+        let mut since_tick = 0;
+        let mut next_tick = busy_poll.then(|| Instant::now() + IDLE_TICK);
         loop {
             let received = self.receive(&mut batch, &mut since_tick);
-            // Do not wait for another receive to finish a connection's output.
+            // An empty poll has queued no output. Keep the deadline across
+            // successful reads so sparse traffic cannot postpone it forever.
+            if let Some(deadline) = &mut next_tick
+                && matches!(&received, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                let now = Instant::now();
+                if now < *deadline {
+                    continue;
+                }
+                *deadline = now + IDLE_TICK;
+            }
             self.flush_ready();
             if received.is_err() {
                 since_tick = 0;
@@ -214,7 +227,13 @@ impl Endpoint {
     }
 }
 
-pub fn serve(port: u16, threads: usize, max_streams: u32, receive_buffer: libc::c_int) {
+pub fn serve(
+    port: u16,
+    threads: usize,
+    max_streams: u32,
+    receive_buffer: libc::c_int,
+    busy_poll: bool,
+) {
     let config = Arc::new(tls_config());
     let sockets: Vec<_> = (0..threads)
         .map(|_| sys::udp_listener(port, receive_buffer))
@@ -224,7 +243,7 @@ pub fn serve(port: u16, threads: usize, max_streams: u32, receive_buffer: libc::
         let config = config.clone();
         running.push(std::thread::spawn(move || {
             sys::pin_to_cpu(cpu);
-            Endpoint::new(socket, config, max_streams).run()
+            Endpoint::new(socket, config, max_streams).run(busy_poll)
         }));
     }
     for t in running {
@@ -389,7 +408,7 @@ mod tests {
                 ep.socket.local_addr().unwrap(),
                 &[(0, &ping), (4, &ping), (2, &ping), (4, &ping), (1, &ping)],
             );
-            let mut batch = ReceiveBatch::new();
+            let mut batch = ReceiveBatch::new(false);
             let mut received = 0;
             while received < 5 {
                 ep.receive(&mut batch, &mut received).unwrap();
@@ -440,7 +459,7 @@ mod tests {
         let second = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = ep.socket.local_addr().unwrap();
         let ping = [frame::PING as u8];
-        let mut batch = ReceiveBatch::new();
+        let mut batch = ReceiveBatch::new(false);
         let mut received = 0;
         send_initials(&first, to, &[(0, &ping), (2, &ping), (1, &ping)]);
         ep.receive(&mut batch, &mut received).unwrap();
@@ -485,7 +504,7 @@ mod tests {
             tx.push(ep.socket.local_addr().unwrap(), &attacker).unwrap();
         }
         tx.flush(&attacker).unwrap();
-        let mut batch = ReceiveBatch::new();
+        let mut batch = ReceiveBatch::new(false);
         let mut received = TICK_EVERY - 3;
         ep.receive(&mut batch, &mut received).unwrap();
         assert_eq!(
@@ -526,7 +545,7 @@ mod tests {
             ep.socket.local_addr().unwrap(),
             &[(0, &[frame::PING as u8])],
         );
-        let mut batch = ReceiveBatch::new();
+        let mut batch = ReceiveBatch::new(false);
         let mut received = TICK_EVERY - 1;
         ep.receive(&mut batch, &mut received).unwrap();
         assert_eq!(received, 0);
