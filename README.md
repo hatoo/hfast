@@ -14,6 +14,13 @@ preface that no HTTP/1.1 request line can begin with, so which one a connection
 is speaking is decided by its first bytes and nothing has to be negotiated.
 Each side takes a full set of threads, so turn off the one not being measured.
 
+For latency-sensitive HTTP/3 runs, try
+`./target/release/hfast --tcp 0 --threads 1 --quic-busy-poll`. Each QUIC worker
+continuously polls its UDP socket, keeping one CPU busy even when idle. This
+can reduce wakeup delays when a client sends requests in bursts. Give the
+client and server separate cores. By default QUIC workers block between
+bursts. The option has no effect on TCP workers.
+
 For bursts of simultaneous QUIC connections, `--udp-receive-buffer 4194304`
 requests a larger receive queue on each worker. Values from 0 to 4194304 are
 accepted; 0 (the default) keeps the host setting. Linux doubles the request for

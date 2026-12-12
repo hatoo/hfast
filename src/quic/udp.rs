@@ -88,6 +88,7 @@ pub(super) fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
 }
 
 pub(super) struct ReceiveBatch {
+    flags: libc::c_int,
     buffers: [Box<[u8]>; BATCH],
     addresses: [libc::sockaddr_in; BATCH],
     lengths: [usize; BATCH],
@@ -96,8 +97,9 @@ pub(super) struct ReceiveBatch {
 }
 
 impl ReceiveBatch {
-    pub fn new() -> Self {
+    pub fn new(busy_poll: bool) -> Self {
         Self {
+            flags: if busy_poll { libc::MSG_DONTWAIT } else { 0 },
             buffers: std::array::from_fn(|_| vec![0; RECEIVE_SIZE].into_boxed_slice()),
             // All-zero sockaddr_in is valid storage for an output address.
             addresses: unsafe { std::mem::zeroed() },
@@ -133,12 +135,13 @@ impl ReceiveBatch {
             messages[i].msg_hdr.msg_control = (&mut controls[i] as *mut ReceiveControl).cast();
             messages[i].msg_hdr.msg_controllen = RECEIVE_CONTROL_SIZE;
         }
-        // WAITFORONE blocks only for the first datagram (subject to SO_RCVTIMEO).
+        // Without MSG_DONTWAIT, WAITFORONE blocks for the first datagram.
         // After that it drains what is available without waiting to fill a batch.
         // All buffers, addresses and iovecs remain live and exclusive for this call.
         let count = if N == 1 {
             // recv_from cannot recover GRO boundaries, even with only one peer.
-            let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut messages[0].msg_hdr, 0) };
+            let n =
+                unsafe { libc::recvmsg(socket.as_raw_fd(), &mut messages[0].msg_hdr, self.flags) };
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -150,7 +153,7 @@ impl ReceiveBatch {
                     socket.as_raw_fd(),
                     messages.as_mut_ptr(),
                     limit as _,
-                    libc::MSG_WAITFORONE,
+                    libc::MSG_WAITFORONE | self.flags,
                     std::ptr::null_mut(),
                 )
             }
@@ -464,7 +467,7 @@ mod tests {
             }
             let sender = socket();
             sender.connect(receiver.local_addr().unwrap()).unwrap();
-            let mut rx = ReceiveBatch::new();
+            let mut rx = ReceiveBatch::new(false);
             for (single, last_size) in [(true, 1000), (false, 1), (true, 1000)] {
                 let expected: Vec<Vec<u8>> = (0..64)
                     .map(|i| vec![i; if i == 63 { last_size } else { 1000 }])
@@ -521,7 +524,7 @@ mod tests {
 
     #[test]
     fn gro_splitting_preserves_tail_empty_and_mutable_payload_boundaries() {
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for (len, size, expected) in [
             (0, Some(1), vec![0]),
             (1, Some(3), vec![1]),
@@ -551,7 +554,7 @@ mod tests {
         let receiver = socket();
         enable_gro(&receiver).unwrap();
         let sender = socket();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for single in [true, false, true] {
             let timestamp = |enabled: libc::c_int| {
                 assert_eq!(
@@ -599,7 +602,7 @@ mod tests {
                 enable_gro(&receiver).unwrap();
             }
             let senders = [socket(), socket()];
-            let mut rx = ReceiveBatch::new();
+            let mut rx = ReceiveBatch::new(false);
             let mut tx = SendBatch::new();
             for single in [true, false, true] {
                 let mut expected = Vec::new();
@@ -931,7 +934,7 @@ mod tests {
         let sender = socket();
         let receivers = [socket(), socket()];
         let mut tx = SendBatch::new();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for round in 0..2 {
             // Cross the capacity boundary and explicitly flush a partial batch.
             for i in 0..BATCH + 3 {
@@ -986,7 +989,7 @@ mod tests {
         let sender = socket();
         let receiver = socket();
         let to = receiver.local_addr().unwrap();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for i in 0..BATCH {
             sender.send_to(&[i as u8], to).unwrap();
         }
@@ -1007,7 +1010,7 @@ mod tests {
         let receiver = socket();
         receiver.set_nonblocking(true).unwrap();
         let to = receiver.local_addr().unwrap();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for (round, single) in [true, false, true, false, false, true]
             .into_iter()
             .enumerate()
@@ -1041,11 +1044,33 @@ mod tests {
     }
 
     #[test]
+    fn busy_poll_handles_empty_and_queued_reads_in_both_modes() {
+        let receiver = socket();
+        let sender = socket();
+        let mut rx = ReceiveBatch::new(true);
+        assert_eq!(rx.flags, libc::MSG_DONTWAIT);
+        for single in [true, false] {
+            assert_eq!(
+                rx.receive(&receiver, single).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            sender
+                .send_to(b"data", receiver.local_addr().unwrap())
+                .unwrap();
+            assert_eq!(rx.receive(&receiver, single).unwrap(), 1);
+            let (mut datagrams, from) = rx.datagrams(0);
+            assert_eq!(from, sender.local_addr().unwrap());
+            assert_eq!(datagrams.next().unwrap(), b"data");
+            assert!(datagrams.next().is_none());
+        }
+    }
+
+    #[test]
     fn receive_mode_changes_recover_after_empty_socket_errors() {
         let sender = socket();
         let receiver = socket();
         receiver.set_nonblocking(true).unwrap();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         for (round, single) in [true, false, true, false].into_iter().enumerate() {
             // An empty-socket error in either mode must leave the receiver
             // ready to return the next datagram with its full payload.
@@ -1069,7 +1094,7 @@ mod tests {
     fn receive_returns_partial_batch_and_idle_timeout() {
         let sender = socket();
         let receiver = socket();
-        let mut rx = ReceiveBatch::new();
+        let mut rx = ReceiveBatch::new(false);
         sender
             .send_to(b"one", receiver.local_addr().unwrap())
             .unwrap();
